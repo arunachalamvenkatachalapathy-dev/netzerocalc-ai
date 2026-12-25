@@ -6,7 +6,7 @@ import NavigationTabs from './components/NavigationTabs.jsx';
 import LandingPage from './components/LandingPage.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { Bot, Building2, Calendar, Database } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from './lib/supabase.js';
+import { supabase, isSupabaseConfigured, withTimeout } from './lib/supabase.js';
 import { loadUserProjects, saveUserProjects, deleteUserProject } from './lib/projectsRepo.js';
 import AuthScreen from './components/AuthScreen.jsx';
 import { normalizeProjectWithCorporate, loadAndMigrateProjects } from './services/ghg/projectMigration.js';
@@ -112,13 +112,21 @@ const normalizeProject = (p) => {
 
 export default function App() {
   const [authUser, setAuthUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured());
+  const [sessionChecked, setSessionChecked] = useState(() => !isSupabaseConfigured());
   const [guestMode, setGuestMode] = useState(() => sessionStorage.getItem('netzerocalc_guest') === 'true');
+  const [showAuth, setShowAuth] = useState(false);
+  const [guestBannerHidden, setGuestBannerHidden] = useState(() => localStorage.getItem('netzerocalc_guest_banner_hidden') === 'true');
   useEffect(() => {
-    if (!supabase) return undefined;
-    supabase.auth.getSession().then(({ data }) => { setAuthUser(data.session?.user ?? null); setAuthLoading(false); });
+    if (!supabase) { setSessionChecked(true); return undefined; }
+    let alive = true;
+    // Never block the first paint on the network. The session check gets a short
+    // budget; if the backend is slow or gone we carry on in guest mode and cloud
+    // sync attaches later only if a session shows up.
+    withTimeout(supabase.auth.getSession(), 2500, { data: { session: null } })
+      .then(({ data }) => { if (!alive) return; setAuthUser(data?.session?.user ?? null); setSessionChecked(true); })
+      .catch(() => { if (alive) setSessionChecked(true); });
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => setAuthUser(session?.user ?? null));
-    return () => listener.subscription.unsubscribe();
+    return () => { alive = false; listener.subscription.unsubscribe(); };
   }, []);
 
   const [showLanding, setShowLanding] = useState(() => {
@@ -155,12 +163,16 @@ export default function App() {
     setCloudReady(false);
     if (!authUser) { setCloudStatus('local'); return () => { alive = false; }; }
     setCloudStatus('loading');
-    loadUserProjects().then(remoteProjects => {
-      if (!alive) return;
-      // Never upload cached data into a different signed-in account.
-      setProjects(remoteProjects?.length ? remoteProjects.map(normalizeProject) : INITIAL_PROJECTS.map(p=>normalizeProject({...p,id:crypto.randomUUID()})));
-      setCloudReady(true); setCloudStatus('saved');
-    }).catch(error => { if (alive) setCloudStatus(`error: ${error.message}`); });
+    // Bounded wait: if the backend does not answer, keep the local workspace as-is.
+    withTimeout(loadUserProjects(), 8000, undefined)
+      .then(remoteProjects => {
+        if (!alive) return;
+        if (remoteProjects === undefined) { setCloudStatus('local'); setCloudReady(true); return; }
+        // Never upload cached data into a different signed-in account.
+        setProjects(remoteProjects?.length ? remoteProjects.map(normalizeProject) : INITIAL_PROJECTS.map(p=>normalizeProject({...p,id:crypto.randomUUID()})));
+        setCloudReady(true); setCloudStatus('saved');
+      })
+      .catch(() => { if (alive) { setCloudStatus('local'); setCloudReady(true); } });
     return () => { alive = false; };
   }, [authUser?.id]);
 
@@ -405,9 +417,13 @@ export default function App() {
     localStorage.setItem('netzerocalc_user_profile', JSON.stringify(userProfile));
   }, [userProfile]);
 
-  if (authLoading) return <div className="min-h-screen grid place-items-center bg-slate-950 text-white">Loading secure workspace...</div>;
-  if (isSupabaseConfigured() && !authUser && !guestMode) {
-    return <AuthScreen onContinueAsGuest={() => { sessionStorage.setItem('netzerocalc_guest', 'true'); setGuestMode(true); }} />;
+  // Sign-in is opt-in. The workspace below always renders from browser storage,
+  // with or without a backend, so a cold visit is usable immediately.
+  if (showAuth && isSupabaseConfigured() && !authUser) {
+    return <AuthScreen
+      onContinueAsGuest={() => { sessionStorage.setItem('netzerocalc_guest', 'true'); setGuestMode(true); setShowAuth(false); }}
+      onBack={() => setShowAuth(false)}
+    />;
   }
 
   // Handlers
@@ -503,8 +519,16 @@ export default function App() {
       )}
 
       {/* Header Bar */}
+      {isSupabaseConfigured() && !authUser && !guestBannerHidden && (
+        <div className="relative z-40 bg-emerald-50 border-b border-emerald-200 px-4 py-2 text-xs text-emerald-900 flex flex-wrap items-center justify-center gap-3">
+          <span><strong>Browser-only mode.</strong> Your work is saved in this browser. No account needed.</span>
+          <button className="font-bold underline" onClick={() => setShowAuth(true)}>Sign in to sync</button>
+          <button className="font-bold text-emerald-700" aria-label="Dismiss browser-only notice" onClick={() => { setGuestBannerHidden(true); localStorage.setItem('netzerocalc_guest_banner_hidden', 'true'); }}>×</button>
+        </div>
+      )}
       <Header 
         signedIn={Boolean(authUser)}
+        onSignIn={() => setShowAuth(true)}
         userProfile={userProfile}
         onUpdateUserProfile={handleUpdateUserProfile}
         activeProject={activeProject}
@@ -513,7 +537,7 @@ export default function App() {
         onGoHome={() => setShowLanding(true)}
         onUpdateProject={updateActiveProject}
         onStartTutorial={handleStartTutorial}
-        onSignOut={() => { sessionStorage.removeItem('netzerocalc_guest'); setGuestMode(false); supabase?.auth.signOut(); }}
+        onSignOut={() => { sessionStorage.removeItem('netzerocalc_guest'); setGuestMode(false); setShowAuth(false); supabase?.auth.signOut().catch(() => {}); }}
       />
 
       {/* Navigation Bar */}
